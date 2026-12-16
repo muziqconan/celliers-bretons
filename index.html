@@ -160,7 +160,7 @@ async function sbUpsert(table, rows, conflictCols) {
   }
 }
 
-const BUILD_VERSION = "20261216-1130";
+const BUILD_VERSION = "20261216-1140";
 
 const SOCIETE = {
   nom: "Les Celliers Bretons",
@@ -1525,7 +1525,7 @@ function CartePane({ clients, isMobile, onSelectClient }) {
                 </div>
                 <div style={{ fontSize: 11.5, color: PALETTE.inkSoft, marginBottom: 4 }}>
                   {c.cp ? c.cp + " " : ""}{c.ville} {c.dist !== undefined ? "\u00b7 " + c.dist.toFixed(1) + " km" : ""}
-                  {isAlert && <span style={{ color: CAT_COLORS.alert, fontWeight: 600 }}> \u00b7 a relancer</span>}
+                  {isAlert && <span style={{ color: CAT_COLORS.alert, fontWeight: 600 }}>{" \u00b7 a relancer"}</span>}
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <a href={wazeUrl(c.lat, c.lon)} target="_blank" rel="noreferrer" style={{ fontSize: 11, background: PALETTE.bottle, color: "#fff", padding: "3px 8px", borderRadius: 5, textDecoration: "none" }}>Waze</a>
