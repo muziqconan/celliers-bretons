@@ -160,7 +160,7 @@ async function sbUpsert(table, rows, conflictCols) {
   }
 }
 
-const BUILD_VERSION = "20260916-1208";
+const BUILD_VERSION = "20261216-1130";
 
 const SOCIETE = {
   nom: "Les Celliers Bretons",
@@ -183,6 +183,29 @@ const PALETTE = {
   rustBg: "#F3E2DC",
   line: "#E1D8C4",
 };
+
+// Couleurs des categories (carte + liste), bien distinctes
+const CAT_COLORS = { mine: "#16A34A", others: "#F08C00", prospect: "#2563EB", alert: "#DC2626" };
+function clientCat(c) {
+  if (c.statut === "prospect") return "prospect";
+  return (c.commercial || "Pierre") === "Pierre" ? "mine" : "others";
+}
+function isValidCp(cp) { return /^\d{5}$/.test(String(cp || "").trim()); }
+// Corrige les fautes de frappe evidentes sur les codes postaux parisiens
+function cpGuess(cp) {
+  const s = String(cp || "").replace(/\s+/g, "");
+  if (/^\d{5}$/.test(s)) return s;
+  if (/^750\d{3}$/.test(s)) return "75" + s.slice(3);   // 750014 -> 75014
+  if (/^75\d{2}$/.test(s)) return "750" + s.slice(2);   // 7503 -> 75003
+  return null;
+}
+// Recherche client : nom, nom public, ville, rue, ou debut du code postal si on tape des chiffres
+function matchesClientSearch(c, raw) {
+  const q = String(raw || "").trim().toLowerCase();
+  if (!q) return true;
+  if (/^\d{2,5}$/.test(q)) return String(c.cp || "").trim().startsWith(q);
+  return [c.nom, c.nom_public, c.ville, c.rue, c.cp].some((v) => String(v || "").toLowerCase().includes(q));
+}
 
 const DASH = "\u2014";
 const MONTH_LABELS_FR = ["", "janv", "f\u00e9vr", "mars", "avr", "mai", "juin", "juil", "ao\u00fbt", "sept", "oct", "nov", "d\u00e9c"];
@@ -297,7 +320,7 @@ function ClientNotesPanel({ client, onClientUpdated }) {
   const [notes, setNotes] = useState(null);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState({ rue: "", cp: "", tel: "", mob: "", email: "", gerant: "", nom_public: "", commercial: "" });
+  const [form, setForm] = useState({ rue: "", cp: "", ville: "", tel: "", mob: "", email: "", gerant: "", nom_public: "", commercial: "" });
   const [visitDate, setVisitDate] = useState(todayStr());
   const [visitObs, setVisitObs] = useState("");
   const [editingVisitIdx, setEditingVisitIdx] = useState(null);
@@ -363,6 +386,7 @@ function ClientNotesPanel({ client, onClientUpdated }) {
           setForm({
             rue: overrides.rue ?? client.rue ?? "",
             cp: overrides.cp ?? client.cp ?? "",
+            ville: client.ville ?? "",
             tel: overrides.tel ?? client.tel ?? "",
             mob: overrides.mob ?? client.mob ?? "",
             email: overrides.email ?? client.email ?? "",
@@ -376,7 +400,7 @@ function ClientNotesPanel({ client, onClientUpdated }) {
           setNotes({ overrides: {}, visites: [], transaction: {} });
           setTransactionForm({ statut: "", ca: "", prix_vente: "", places: "", places_terrasse: "", loyer: "" });
           setForm({
-            rue: client.rue || "", cp: client.cp || "", tel: client.tel || "",
+            rue: client.rue || "", cp: client.cp || "", ville: client.ville || "", tel: client.tel || "",
             mob: client.mob || "", email: client.email || "", gerant: client.gerant || "",
             nom_public: client.nom_public || "", commercial: client.commercial || "",
           });
@@ -397,13 +421,37 @@ function ClientNotesPanel({ client, onClientUpdated }) {
   }
 
   async function saveField() {
+    const cpClean = String(form.cp || "").replace(/\s+/g, "");
+    if (cpClean && !isValidCp(cpClean)) {
+      setSaveError("Le code postal doit faire 5 chiffres (ex : 75003).");
+      return;
+    }
+    form.cp = cpClean;
+    const oldRue = (notes.overrides.rue || client.rue || "").trim();
+    const oldCp = (notes.overrides.cp || client.cp || "").trim();
+    const oldVille = (client.ville || "").trim();
+    const adresseChangee = oldRue !== (form.rue || "").trim() || oldCp !== cpClean || oldVille !== (form.ville || "").trim();
+    const patchClient = {
+      nom_public: form.nom_public || null, commercial: form.commercial || null,
+      rue: form.rue || null, cp: cpClean || null, ville: form.ville || null,
+      tel: form.tel || null, mob: form.mob || null, email: form.email || null, gerant: form.gerant || null,
+    };
+    if (cpClean) patchClient.dept = cpClean.slice(0, 2);
+    if (adresseChangee) {
+      // on relocalise tout de suite pour que la carte suive
+      let geo = null;
+      try { geo = await geocodeAddress(form.rue, cpClean, form.ville); } catch (e) { geo = null; }
+      patchClient.lat = geo ? geo.lat : null;
+      patchClient.lon = geo ? geo.lon : null;
+      patchClient.geocoded_at = geo ? new Date().toISOString() : null;
+    }
     const overridesOnly = { rue: form.rue, cp: form.cp, tel: form.tel, mob: form.mob, email: form.email, gerant: form.gerant };
     const updated = { ...notes, overrides: overridesOnly };
     try {
       await persist(updated);
       await sbFetch("clients?nom_norm=eq." + idEnc, {
         method: "PATCH",
-        body: JSON.stringify({ nom_public: form.nom_public || null, commercial: form.commercial || null }),
+        body: JSON.stringify(patchClient),
       });
       setNotes(updated);
       setEditing(false);
@@ -507,7 +555,8 @@ function ClientNotesPanel({ client, onClientUpdated }) {
           <input placeholder="Nom public (ex: Creperie Hirondelle)" value={form.nom_public} onChange={(e) => setForm({ ...form, nom_public: e.target.value })} style={inputStyle} />
           <input placeholder="Commercial en charge" value={form.commercial} onChange={(e) => setForm({ ...form, commercial: e.target.value })} style={inputStyle} />
           <input placeholder="Rue" value={form.rue} onChange={(e) => setForm({ ...form, rue: e.target.value })} style={inputStyle} />
-          <input placeholder="Code postal" value={form.cp} onChange={(e) => setForm({ ...form, cp: e.target.value })} style={inputStyle} />
+          <input placeholder="Code postal (5 chiffres)" inputMode="numeric" maxLength={6} value={form.cp} onChange={(e) => setForm({ ...form, cp: e.target.value })} style={{ ...inputStyle, borderColor: form.cp && !isValidCp(String(form.cp).replace(/\s+/g, "")) ? CAT_COLORS.alert : undefined }} />
+          <input placeholder="Ville" value={form.ville} onChange={(e) => setForm({ ...form, ville: e.target.value })} style={inputStyle} />
           <input placeholder="Gerant / contact" value={form.gerant} onChange={(e) => setForm({ ...form, gerant: e.target.value })} style={inputStyle} />
           <input placeholder="Telephone fixe" value={form.tel} onChange={(e) => setForm({ ...form, tel: e.target.value })} style={inputStyle} />
           <input placeholder="Telephone portable" value={form.mob} onChange={(e) => setForm({ ...form, mob: e.target.value })} style={inputStyle} />
@@ -807,7 +856,7 @@ async function geocodeAddress(rue, cp, ville) {
   const data = await res.json();
   const f = data.features && data.features[0];
   if (!f) return null;
-  return { lon: f.geometry.coordinates[0], lat: f.geometry.coordinates[1] };
+  return { lon: f.geometry.coordinates[0], lat: f.geometry.coordinates[1], postcode: f.properties && f.properties.postcode, city: f.properties && f.properties.city, score: f.properties && f.properties.score };
 }
 
 function GeocodePane({ clientsToGeocode, onDone }) {
@@ -888,7 +937,123 @@ function GeocodePane({ clientsToGeocode, onDone }) {
   );
 }
 
-function ImportPane({ onImported, clientsToGeocode }) {
+function CpCheckPane({ allClients, onDone }) {
+  const [rows, setRows] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(null);
+  const [status, setStatus] = useState(null);
+  const [notesMap, setNotesMap] = useState({});
+
+  async function analyser() {
+    setBusy(true); setStatus(null); setRows(null);
+    try {
+      const notes = await sbFetchAll("client_notes?select=client_nom_norm,overrides");
+      const nm = {};
+      notes.forEach((n) => { nm[n.client_nom_norm] = n.overrides || {}; });
+      setNotesMap(nm);
+      const suspects = [];
+      allClients.forEach((c) => {
+        const ov = nm[c.nom_norm] || {};
+        const cpTable = String(c.cp || "").trim();
+        const cpEff = String(ov.cp || c.cp || "").replace(/\s+/g, "");
+        const rueEff = ov.rue || c.rue || "";
+        const invalide = !isValidCp(cpEff);
+        const nonReporte = isValidCp(cpEff) && cpEff !== cpTable;
+        const deptFaux = isValidCp(cpEff) && c.dept && /^\d{2}$/.test(c.dept) && cpEff.slice(0, 2) !== c.dept;
+        if (invalide || nonReporte || deptFaux) suspects.push({ c, ov, cpEff, rueEff, invalide, nonReporte, deptFaux });
+      });
+      const out = [];
+      for (let i = 0; i < suspects.length; i++) {
+        const s = suspects[i];
+        setProgress({ current: i + 1, total: suspects.length, nom: s.c.nom });
+        let proposition = null, source = "";
+        if (s.nonReporte && !s.invalide) { proposition = s.cpEff; source = "saisi dans la fiche"; }
+        const guess = cpGuess(s.cpEff);
+        let geo = null;
+        if (s.invalide && (s.rueEff || s.c.ville)) {
+          try { geo = await geocodeAddress(s.rueEff, "", s.c.ville); } catch (e) { geo = null; }
+          await sleep(120);
+        }
+        if (!proposition && geo && geo.postcode && (geo.score || 0) >= 0.5) { proposition = geo.postcode; source = "adresse officielle (" + (geo.city || "") + ")"; }
+        if (!proposition && guess && guess !== s.cpEff) { proposition = guess; source = "faute de frappe evidente"; }
+        if (!proposition && s.deptFaux) { proposition = s.cpEff; source = "departement a recaler"; }
+        out.push({ ...s, proposition, source, coche: !!proposition });
+      }
+      setRows(out);
+    } catch (e) {
+      setStatus({ ok: false, msg: "Analyse impossible : " + e.message });
+    } finally {
+      setBusy(false); setProgress(null);
+    }
+  }
+
+  async function corriger() {
+    const todo = rows.filter((r) => r.coche && r.proposition && isValidCp(r.proposition));
+    setBusy(true);
+    let ok = 0, fail = 0;
+    for (let i = 0; i < todo.length; i++) {
+      const r = todo[i];
+      setProgress({ current: i + 1, total: todo.length, nom: r.c.nom });
+      try {
+        const enc = encodeURIComponent(r.c.nom_norm);
+        await sbFetch("clients?nom_norm=eq." + enc, {
+          method: "PATCH",
+          body: JSON.stringify({ cp: r.proposition, dept: r.proposition.slice(0, 2) }),
+        });
+        if (r.ov && r.ov.cp && r.ov.cp !== r.proposition) {
+          await sbFetch("client_notes?client_nom_norm=eq." + enc, {
+            method: "PATCH",
+            body: JSON.stringify({ overrides: { ...r.ov, cp: r.proposition } }),
+          });
+        }
+        ok++;
+      } catch (e) { fail++; }
+    }
+    setBusy(false); setProgress(null); setRows(null);
+    setStatus({ ok: fail === 0, msg: ok + " code(s) postal(aux) corrige(s)" + (fail ? ", " + fail + " en echec" : "") + "." });
+    if (onDone) onDone();
+  }
+
+  const nbCoches = rows ? rows.filter((r) => r.coche && r.proposition).length : 0;
+  return (
+    <div style={{ background: PALETTE.paper, border: "1px solid " + PALETTE.line, borderRadius: 16, padding: 18 }}>
+      <div style={{ fontSize: 15, fontWeight: 700, color: PALETTE.bottleDark, marginBottom: 4 }}>Verifier les codes postaux</div>
+      <div style={{ fontSize: 12.5, color: PALETTE.inkSoft, marginBottom: 12 }}>
+        Repere les codes postaux qui ne font pas 5 chiffres (ex : 7503), ceux qui ne collent pas au departement,
+        et ceux modifies dans une fiche mais pas reportes dans la base. Propose la correction ; rien n'est modifie sans votre clic.
+      </div>
+      <button onClick={analyser} disabled={busy} style={primaryBtnStyle}>{busy && !rows ? "Analyse en cours..." : "Analyser les codes postaux"}</button>
+      {progress && <div style={{ marginTop: 8, fontSize: 12, color: PALETTE.inkSoft }}>{progress.current} / {progress.total} &middot; {progress.nom}</div>}
+      {status && <div style={{ marginTop: 10, fontSize: 12.5, color: status.ok ? PALETTE.bottle : PALETTE.rust }}>{status.msg}</div>}
+      {rows && rows.length === 0 && <div style={{ marginTop: 10, fontSize: 12.5, color: PALETTE.bottle }}>Tous les codes postaux sont corrects.</div>}
+      {rows && rows.length > 0 && (
+        <div style={{ marginTop: 12 }}>
+          <div style={{ maxHeight: 360, overflowY: "auto", border: "1px solid " + PALETTE.line, borderRadius: 8 }}>
+            {rows.map((r, i) => (
+              <label key={r.c.nom_norm} style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "8px 10px", borderBottom: "1px solid " + PALETTE.line, fontSize: 12.5, cursor: r.proposition ? "pointer" : "default" }}>
+                <input type="checkbox" disabled={!r.proposition} checked={r.coche} onChange={(e) => setRows(rows.map((x, j) => j === i ? { ...x, coche: e.target.checked } : x))} />
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontWeight: 600 }}>{r.c.nom_public || r.c.nom} <span style={{ fontWeight: 400, color: PALETTE.inkSoft }}>&middot; {r.rueEff} {r.c.ville}</span></div>
+                  <div>
+                    <span style={{ color: CAT_COLORS.alert }}>{r.cpEff || "(vide)"}</span>
+                    {" \u2192 "}
+                    {r.proposition ? <b style={{ color: CAT_COLORS.mine }}>{r.proposition}</b> : <span style={{ color: PALETTE.inkSoft }}>a corriger a la main dans la fiche</span>}
+                    {r.source && <span style={{ color: PALETTE.inkSoft }}> ({r.source})</span>}
+                  </div>
+                </div>
+              </label>
+            ))}
+          </div>
+          <button onClick={corriger} disabled={busy || nbCoches === 0} style={{ ...primaryBtnStyle, marginTop: 10 }}>
+            {busy ? "Correction en cours..." : "Corriger les " + nbCoches + " code(s) coche(s)"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ImportPane({ onImported, clientsToGeocode, allClients }) {
   const [commission, setCommission] = useState("P1");
   const [clientsStatus, setClientsStatus] = useState(null);
   const [clientsBusy, setClientsBusy] = useState(false);
@@ -1106,6 +1271,8 @@ function ImportPane({ onImported, clientsToGeocode }) {
         )}
       </div>
 
+      <CpCheckPane allClients={allClients || []} onDone={onImported} />
+
       <GeocodePane clientsToGeocode={clientsToGeocode} onDone={onImported} />
     </div>
   );
@@ -1174,18 +1341,18 @@ function CartePane({ clients, isMobile, onSelectClient }) {
     markersRef.current.forEach((m) => map.removeLayer(m));
     markersRef.current = [];
 
-    const toShow = center ? nearest : geocoded;
+    const RANK = { prospect: 0, others: 1, mine: 2 };
+    // prospects dessines en premier, mes clients par-dessus
+    const toShow = [...(center ? nearest : geocoded)].sort((a, b) => RANK[clientCat(a)] - RANK[clientCat(b)]);
     toShow.forEach((c) => {
-      const isAlert = c.joursDepuis !== null && c.joursDepuis !== undefined && c.joursDepuis >= 45;
-      const isProspect = c.statut === "prospect";
-      const isMine = (c.commercial || "Pierre") === "Pierre";
-      const markerColor = isProspect ? "#2E5F82" : isAlert ? "#A8462F" : isMine ? "#3E4E31" : "#B8863B";
+      const cat = clientCat(c);
+      const isAlert = cat !== "prospect" && c.joursDepuis !== null && c.joursDepuis !== undefined && c.joursDepuis >= 45;
       const marker = L.circleMarker([c.lat, c.lon], {
-        radius: 7,
-        color: markerColor,
-        fillColor: markerColor,
-        fillOpacity: 0.85,
-        weight: 1,
+        radius: cat === "mine" ? 9 : cat === "others" ? 8 : 6,
+        color: isAlert ? CAT_COLORS.alert : "#FFFFFF",
+        weight: isAlert ? 3.5 : 2,
+        fillColor: CAT_COLORS[cat],
+        fillOpacity: 0.95,
       }).addTo(map);
       const distTxt = c.dist !== undefined ? "<div>" + c.dist.toFixed(1) + " km</div>" : "";
       marker.bindPopup(
@@ -1226,7 +1393,7 @@ function CartePane({ clients, isMobile, onSelectClient }) {
 
     if (center) {
       const centerMarker = L.marker([center.lat, center.lon], {
-        icon: L.divIcon({ className: "", html: "<div style='background:#B8863B;width:14px;height:14px;border-radius:50%;border:2px solid white;box-shadow:0 0 4px rgba(0,0,0,.4)'></div>" }),
+        icon: L.divIcon({ className: "", html: "<div style='background:#111;width:14px;height:14px;border-radius:50%;border:2px solid white;box-shadow:0 0 4px rgba(0,0,0,.4)'></div>" }),
       }).addTo(map);
       markersRef.current.push(centerMarker);
       map.setView([center.lat, center.lon], 11);
@@ -1240,7 +1407,7 @@ function CartePane({ clients, isMobile, onSelectClient }) {
     if (!search.trim()) return [];
     const q = search.trim().toLowerCase();
     return clients
-      .filter((c) => c.lat && c.lon && (c.nom.toLowerCase().includes(q) || (c.nom_public || "").toLowerCase().includes(q) || (c.ville || "").toLowerCase().includes(q)))
+      .filter((c) => c.lat && c.lon && matchesClientSearch(c, q))
       .slice(0, 8);
   }, [search, clients]);
 
@@ -1315,25 +1482,25 @@ function CartePane({ clients, isMobile, onSelectClient }) {
             Aucun client localise pour l'instant &mdash; utilisez le bouton de localisation dans l'onglet Importer.
           </div>
         )}
-        <div style={{ display: "flex", gap: 14, marginBottom: 8, fontSize: 11.5, color: PALETTE.inkSoft, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 16, marginBottom: 8, fontSize: 12.5, color: PALETTE.inkSoft, flexWrap: "wrap" }}>
           <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
             <input type="checkbox" checked={filtreCategories.mine} onChange={(e) => setFiltreCategories((f) => ({ ...f, mine: e.target.checked }))} />
-            <span style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: "#3E4E31" }} />
-            Mes clients
+            <span style={{ display: "inline-block", width: 13, height: 13, borderRadius: "50%", background: CAT_COLORS.mine, boxShadow: "0 0 0 1px rgba(0,0,0,.25)" }} />
+            <b style={{ color: CAT_COLORS.mine }}>Mes clients</b>
           </label>
           <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
             <input type="checkbox" checked={filtreCategories.others} onChange={(e) => setFiltreCategories((f) => ({ ...f, others: e.target.checked }))} />
-            <span style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: "#B8863B" }} />
-            Clients Steven / Celliers
+            <span style={{ display: "inline-block", width: 12, height: 12, borderRadius: "50%", background: CAT_COLORS.others, boxShadow: "0 0 0 1px rgba(0,0,0,.25)" }} />
+            <b style={{ color: "#B86A00" }}>Clients Steven / Celliers</b>
           </label>
           <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
             <input type="checkbox" checked={filtreCategories.prospect} onChange={(e) => setFiltreCategories((f) => ({ ...f, prospect: e.target.checked }))} />
-            <span style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: "#2E5F82" }} />
-            Prospects
+            <span style={{ display: "inline-block", width: 10, height: 10, borderRadius: "50%", background: CAT_COLORS.prospect, boxShadow: "0 0 0 1px rgba(0,0,0,.25)" }} />
+            <b style={{ color: CAT_COLORS.prospect }}>Prospects</b>
           </label>
           <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <span style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: "#A8462F" }} />
-            A relancer (couleur, pas un filtre)
+            <span style={{ display: "inline-block", width: 9, height: 9, borderRadius: "50%", background: "#fff", border: "3px solid " + CAT_COLORS.alert }} />
+            <b style={{ color: CAT_COLORS.alert }}>Contour rouge = a relancer</b>
           </span>
         </div>
         <div ref={mapDivRef} style={{ height: isMobile ? 340 : 560, borderRadius: 8, overflow: "hidden" }} />
@@ -1345,12 +1512,11 @@ function CartePane({ clients, isMobile, onSelectClient }) {
         </div>
         <div style={{ maxHeight: 540, overflowY: "auto" }}>
           {(center ? nearest : geocoded).map((c) => {
-            const isAlert = c.joursDepuis !== null && c.joursDepuis !== undefined && c.joursDepuis >= 45;
-            const isProspect = c.statut === "prospect";
-            const isMine = (c.commercial || "Pierre") === "Pierre";
-            const statusColor = isProspect ? "#2E5F82" : isAlert ? "#A8462F" : isMine ? "#3E4E31" : "#B8863B";
+            const cat = clientCat(c);
+            const isAlert = cat !== "prospect" && c.joursDepuis !== null && c.joursDepuis !== undefined && c.joursDepuis >= 45;
+            const statusColor = CAT_COLORS[cat];
             return (
-              <div key={c.id} style={{ padding: "8px 4px 8px 10px", borderBottom: "1px solid " + PALETTE.line, borderLeft: "3px solid " + statusColor }}>
+              <div key={c.id} style={{ padding: "8px 4px 8px 10px", borderBottom: "1px solid " + PALETTE.line, borderLeft: "5px solid " + statusColor }}>
                 <div
                   onClick={() => onSelectClient && onSelectClient(c)}
                   style={{ fontSize: 13, fontWeight: 500, color: PALETTE.ink, cursor: onSelectClient ? "pointer" : "default", textDecoration: onSelectClient ? "underline" : "none" }}
@@ -1358,7 +1524,8 @@ function CartePane({ clients, isMobile, onSelectClient }) {
                   {c.nom_public || c.nom}
                 </div>
                 <div style={{ fontSize: 11.5, color: PALETTE.inkSoft, marginBottom: 4 }}>
-                  {c.ville} {c.dist !== undefined ? "\u00b7 " + c.dist.toFixed(1) + " km" : ""}
+                  {c.cp ? c.cp + " " : ""}{c.ville} {c.dist !== undefined ? "\u00b7 " + c.dist.toFixed(1) + " km" : ""}
+                  {isAlert && <span style={{ color: CAT_COLORS.alert, fontWeight: 600 }}> \u00b7 a relancer</span>}
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <a href={wazeUrl(c.lat, c.lon)} target="_blank" rel="noreferrer" style={{ fontSize: 11, background: PALETTE.bottle, color: "#fff", padding: "3px 8px", borderRadius: 5, textDecoration: "none" }}>Waze</a>
@@ -1874,11 +2041,7 @@ function SuiviClientsApp({ onLogout }) {
       else if (viewMode === "sans_stats") matchView = !isDeleted && !isProspect && !hasStats;
       else matchView = !isDeleted && !isProspect && hasStats; // actifs
       if (!matchView) return false;
-      const matchSearch =
-        search.trim() === "" ||
-        c.nom.toLowerCase().includes(search.toLowerCase()) ||
-        (c.nom_public || "").toLowerCase().includes(search.toLowerCase()) ||
-        (c.ville || "").toLowerCase().includes(search.toLowerCase());
+      const matchSearch = matchesClientSearch(c, search);
       const matchDept = deptFilter === "TOUS" || c.dept === deptFilter;
       const matchComm = commFilter === "TOUS" || c.commission === commFilter;
       const matchCommercial = commercialFilter === "TOUS" || c.commercial === commercialFilter;
@@ -2061,6 +2224,7 @@ function SuiviClientsApp({ onLogout }) {
         <ImportPane
           onImported={() => setReloadKey((k) => k + 1)}
           clientsToGeocode={clients.filter((c) => !deletedIds.includes(c.id) && (c.prod.length > 0 || c.statut === "prospect") && !c.lat)}
+          allClients={clients.filter((c) => !deletedIds.includes(c.id))}
         />
       )}
       {tab === "carte" && (
@@ -2174,7 +2338,7 @@ function SuiviClientsApp({ onLogout }) {
           <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0,1.5fr) minmax(0,1fr)", gap: 16 }}>
             <div style={{ display: isMobile && mobileVue === "fiche" ? "none" : "block", background: PALETTE.paper, border: "1px solid " + PALETTE.line, borderRadius: 16, padding: 16 }}>
               <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
-                <input type="text" placeholder="Rechercher un client ou une ville..." enterKeyHint="search" value={search} onChange={(e) => setSearch(e.target.value)} style={{ ...inputStyle, flex: "1 1 200px" }} />
+                <input type="text" placeholder="Client, ville, rue ou code postal (ex : 75014)..." enterKeyHint="search" value={search} onChange={(e) => setSearch(e.target.value)} style={{ ...inputStyle, flex: "1 1 200px" }} />
                 {isMobile && (
                   <button onClick={() => setShowFiltres((v) => !v)} style={secondaryBtnStyle}>
                     {showFiltres ? "Masquer les filtres" : "Filtres"}
@@ -2245,17 +2409,17 @@ function SuiviClientsApp({ onLogout }) {
               <div style={{ maxHeight: 520, overflowY: "auto" }}>
                 {commerciaux.length > 0 && (
                   <div style={{ display: "flex", gap: 12, marginBottom: 8, fontSize: 11, color: PALETTE.inkSoft, flexWrap: "wrap" }}>
-                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: PALETTE.bottle, marginRight: 4 }} />Mes clients</span>
-                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: "#B8863B", marginRight: 4 }} />Steven / Celliers</span>
-                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: PALETTE.rust, marginRight: 4 }} />A relancer</span>
-                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: "#2E5F82", marginRight: 4 }} />Prospect</span>
+                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CAT_COLORS.mine, marginRight: 4 }} />Mes clients</span>
+                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CAT_COLORS.others, marginRight: 4 }} />Steven / Celliers</span>
+                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CAT_COLORS.alert, marginRight: 4 }} />A relancer</span>
+                    <span><span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: CAT_COLORS.prospect, marginRight: 4 }} />Prospect</span>
                   </div>
                 )}
                 {filtered.map((c) => {
                   const isAlert = c.joursDepuis !== null && c.joursDepuis >= alertThreshold;
                   const isProspect = c.statut === "prospect";
                   const isMine = (c.commercial || "Pierre") === "Pierre";
-                  const statusColor = isProspect ? "#2E5F82" : isAlert ? PALETTE.rust : isMine ? PALETTE.bottle : "#B8863B";
+                  const statusColor = isProspect ? CAT_COLORS.prospect : isAlert ? CAT_COLORS.alert : isMine ? CAT_COLORS.mine : CAT_COLORS.others;
                   const isSelected = selected && selected.id === c.id;
                   return (
                     <div key={c.id} onClick={() => { setSelectedId(c.id); if (isMobile) setMobileVue("fiche"); }} style={{
@@ -2294,9 +2458,9 @@ function SuiviClientsApp({ onLogout }) {
               display: isMobile && mobileVue === "liste" ? "none" : "block",
               background: PALETTE.paper, border: "1px solid " + PALETTE.line, borderRadius: 16, padding: 16,
               borderTop: selected ? "4px solid " + (
-                selected.statut === "prospect" ? "#2E5F82" :
-                (selected.joursDepuis !== null && selected.joursDepuis >= alertThreshold) ? PALETTE.rust :
-                (selected.commercial || "Pierre") === "Pierre" ? PALETTE.bottle : "#B8863B"
+                selected.statut === "prospect" ? CAT_COLORS.prospect :
+                (selected.joursDepuis !== null && selected.joursDepuis >= alertThreshold) ? CAT_COLORS.alert :
+                (selected.commercial || "Pierre") === "Pierre" ? CAT_COLORS.mine : CAT_COLORS.others
               ) : "1px solid " + PALETTE.line,
             }}>
               {isMobile && (
